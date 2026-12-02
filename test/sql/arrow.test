@@ -22,3 +22,13 @@ WITH data_union AS (
     SELECT * FROM data
 )
 SELECT * FROM to_arrow_ipc((SELECT * FROM data_union ORDER BY col));
+
+statement error
+SELECT * FROM scan_arrow_ipc([])
+----
+IPC buffers passed to arrow scan should contain entire stream
+
+statement error
+SELECT * FROM scan_arrow_ipc(NULL)
+----
+the list of buffers cannot be NULL

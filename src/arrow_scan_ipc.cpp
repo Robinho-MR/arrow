@@ -1,135 +1,202 @@
 #include "arrow_scan_ipc.hpp"
 
-namespace duckdb {
+#include "arrow_stream_buffer.hpp"
 
-TableFunction ArrowIPCTableFunction::GetFunction() {
-  child_list_t<LogicalType> make_buffer_struct_children{
-      {"ptr", LogicalType::UBIGINT}, {"size", LogicalType::UBIGINT}};
+#include "arrow/c/bridge.h"
 
-  TableFunction scan_arrow_ipc_func(
-      "scan_arrow_ipc",
-      {LogicalType::LIST(LogicalType::STRUCT(make_buffer_struct_children))},
-      ArrowIPCTableFunction::ArrowScanFunction,
-      ArrowIPCTableFunction::ArrowScanBind,
-      ArrowTableFunction::ArrowScanInitGlobal,
-      ArrowTableFunction::ArrowScanInitLocal);
+#include <algorithm>
+#include <atomic>
+#include <memory>
+#include <string>
+#include <unordered_set>
+#include <vector>
 
-  scan_arrow_ipc_func.cardinality = ArrowTableFunction::ArrowScanCardinality;
-  scan_arrow_ipc_func.projection_pushdown = true;
-  scan_arrow_ipc_func.filter_pushdown = false;
+namespace duckdb_arrow {
 
-  return scan_arrow_ipc_func;
-}
+using namespace duckdb::cxx;
 
-unique_ptr<FunctionData> ArrowIPCTableFunction::ArrowScanBind(
-    ClientContext &context, TableFunctionBindInput &input,
-    vector<LogicalType> &return_types, vector<string> &names) {
-  auto stream_decoder = make_uniq<BufferingArrowIPCStreamDecoder>();
+namespace {
 
-  // Decode buffer ptr list
-  auto buffer_ptr_list = ListValue::GetChildren(input.inputs[0]);
-  for (auto &buffer_ptr_struct : buffer_ptr_list) {
-    auto unpacked = StructValue::GetChildren(buffer_ptr_struct);
-    uint64_t ptr = unpacked[0].GetValue<uint64_t>();
-    uint64_t size = unpacked[1].GetValue<uint64_t>();
+//! Owns an exported Arrow schema or array until it is handed over
+template <class T> struct ArrowStructGuard {
+  T value{};
 
-    // Feed stream into decoder
-    auto res = stream_decoder->Consume((const uint8_t *)ptr, size);
-
-    if (!res.ok()) {
-      throw IOException("Invalid IPC stream");
+  ArrowStructGuard() { value.release = nullptr; }
+  ~ArrowStructGuard() {
+    if (value.release) {
+      value.release(&value);
     }
   }
+  ArrowStructGuard(const ArrowStructGuard &) = delete;
+  ArrowStructGuard &operator=(const ArrowStructGuard &) = delete;
+};
 
-  if (!stream_decoder->buffer()->is_eos()) {
-    throw IOException(
+struct ScanBindData {
+  std::shared_ptr<BufferingArrowIPCStreamDecoder> decoder;
+  std::shared_ptr<arrow::Schema> schema;
+  std::vector<std::shared_ptr<arrow::RecordBatch>> batches;
+};
+
+struct ScanGlobalState {
+  std::atomic<idx_t> next_batch{0};
+};
+
+struct ScanLocalState {
+  std::unique_ptr<ArrowImporter> importer;
+  //! Whether the importer holds an array that is not drained yet
+  bool pending = false;
+  //! The chunk the output chunk references, kept alive until the next call
+  std::unique_ptr<DataChunk> current;
+};
+
+void CheckArrow(const arrow::Status &status, const char *what) {
+  if (!status.ok()) {
+    throw InvalidInputException(std::string(what) + ": " + status.ToString());
+  }
+}
+
+std::unique_ptr<ArrowImporter>
+CreateImporter(Context &context, const ScanBindData &bind, idx_t batch_size) {
+  ArrowStructGuard<ArrowSchema> schema;
+  CheckArrow(arrow::ExportSchema(*bind.schema, &schema.value),
+             "Could not export the Arrow schema");
+  return std::make_unique<ArrowImporter>(context, schema.value, batch_size);
+}
+
+//! Same naming as the engine's arrow scan: empty names become v<index>,
+//! duplicates get a _<n> suffix
+std::vector<std::string> ResolveNames(const Schema &resolved) {
+  std::vector<std::string> names;
+  std::unordered_set<std::string> seen;
+  for (idx_t i = 0; i < resolved.GetFieldCount(); i++) {
+    std::string name(resolved.GetFieldName(i));
+    if (name.empty()) {
+      name = "v" + std::to_string(i);
+    }
+    if (seen.count(name)) {
+      auto base = name;
+      idx_t repetition = 1;
+      while (seen.count(name)) {
+        name = base + "_" + std::to_string(repetition++);
+      }
+    }
+    seen.insert(name);
+    names.push_back(std::move(name));
+  }
+  return names;
+}
+
+void ScanBind(TableFunction::BindInput &input) {
+  auto decoder = std::make_shared<BufferingArrowIPCStreamDecoder>();
+
+  // Decode the buffers of the stream
+  auto buffers = input.GetConstantArgument(0);
+  if (buffers.IsNull()) {
+    throw InvalidInputException(
+        "scan_arrow_ipc: the list of buffers cannot be NULL");
+  }
+  for (idx_t i = 0; i < buffers.GetChildCount(); i++) {
+    auto buffer = buffers.GetChild(i);
+    if (buffer.IsNull()) {
+      throw InvalidInputException("scan_arrow_ipc: a buffer cannot be NULL");
+    }
+    auto ptr = buffer.GetChild(0).Get<uint64_t>();
+    auto size = buffer.GetChild(1).Get<uint64_t>();
+    auto status = decoder->Consume(reinterpret_cast<const uint8_t *>(ptr),
+                                   static_cast<int64_t>(size));
+    if (!status.ok()) {
+      throw InvalidInputException("Invalid IPC stream");
+    }
+  }
+  if (!decoder->buffer()->is_eos()) {
+    throw InvalidInputException(
         "IPC buffers passed to arrow scan should contain entire stream");
   }
 
-  // These are the params I need to produce from the ipc buffers using the
-  // WebDB.cc code
-  auto stream_factory_ptr = (uintptr_t)&stream_decoder->buffer();
-  auto stream_factory_produce =
-      (stream_factory_produce_t)&ArrowIPCStreamBufferReader::CreateStream;
-  auto stream_factory_get_schema =
-      (stream_factory_get_schema_t)&ArrowIPCStreamBufferReader::GetSchema;
-  auto res = make_uniq<ArrowIPCScanFunctionData>(stream_factory_produce,
-                                                 stream_factory_ptr);
+  auto bind = std::make_unique<ScanBindData>();
+  bind->decoder = decoder;
+  bind->schema = decoder->buffer()->schema();
+  bind->batches = decoder->buffer()->batches();
 
-  // Store decoder
-  res->stream_decoder = std::move(stream_decoder);
-
-  // TODO Everything below this is identical to the bind in
-  // duckdb/src/function/table/arrow.cpp
-  auto &data = *res;
-  stream_factory_get_schema((ArrowArrayStream *)stream_factory_ptr,
-                            data.schema_root.arrow_schema);
-  for (idx_t col_idx = 0;
-       col_idx < (idx_t)data.schema_root.arrow_schema.n_children; col_idx++) {
-    auto &schema = *data.schema_root.arrow_schema.children[col_idx];
-    if (!schema.release) {
-      throw InvalidInputException("arrow_scan: released schema passed");
-    }
-    auto arrow_type =
-       ArrowType::GetArrowLogicalType(DBConfig::GetConfig(context), schema);
-
-    if (schema.dictionary) {
-      auto dictionary_type = ArrowType::GetArrowLogicalType(
-          DBConfig::GetConfig(context), *schema.dictionary);
-      return_types.emplace_back(dictionary_type->GetDuckType());
-      arrow_type->SetDictionary(std::move(dictionary_type));
-    } else {
-      return_types.emplace_back(arrow_type->GetDuckType());
-    }
-    res->arrow_table.AddColumn(col_idx, std::move(arrow_type));
-    auto format = string(schema.format);
-    auto name = string(schema.name);
-    if (name.empty()) {
-      name = string("v") + to_string(col_idx);
-    }
-    names.push_back(name);
+  // Resolve the schema to the result columns
+  auto importer = CreateImporter(input.GetContext(), *bind, 0);
+  auto resolved = importer->GetSchema();
+  auto names = ResolveNames(resolved);
+  for (idx_t i = 0; i < resolved.GetFieldCount(); i++) {
+    input.AddResultColumn(names[i], resolved.GetFieldType(i));
   }
-  QueryResult::DeduplicateColumns(names);
-  return std::move(res);
+
+  idx_t rows = 0;
+  for (auto &batch : bind->batches) {
+    rows += static_cast<idx_t>(batch->num_rows());
+  }
+  input.SetCardinality(rows, true);
+  input.SetBindData<ScanBindData>(std::move(*bind));
 }
 
-// Same as regular arrow scan, except ArrowToDuckDB call TODO: refactor to allow
-// nicely overriding this
-void ArrowIPCTableFunction::ArrowScanFunction(ClientContext &context,
-                                              TableFunctionInput &data_p,
-                                              DataChunk &output) {
-  if (!data_p.local_state) {
-    return;
-  }
-  auto &data = data_p.bind_data->CastNoConst<ArrowScanFunctionData>();
-  auto &state = data_p.local_state->Cast<ArrowScanLocalState>();
-  auto &global_state = data_p.global_state->Cast<ArrowScanGlobalState>();
+void ScanInitGlobal(TableFunction::InitGlobalInput &input) {
+  input.SetGlobalState<ScanGlobalState>();
+  input.SetMaxThreads(
+      std::max<idx_t>(1, input.GetBindData<ScanBindData>().batches.size()));
+}
 
-  //! Out of tuples in this chunk
-  if (state.chunk_offset >= (idx_t)state.chunk->arrow_array.length) {
-    if (!ArrowScanParallelStateNext(context, data_p.bind_data.get(), state,
-                                    global_state)) {
+void ScanInitLocal(TableFunction::InitLocalInput &input) {
+  input.SetLocalState<ScanLocalState>();
+}
+
+void ScanExec(TableFunction::ExecInput &input) {
+  auto &bind = input.GetBindData<ScanBindData>();
+  auto &global = input.GetGlobalState<ScanGlobalState>();
+  auto &local = input.GetLocalState<ScanLocalState>();
+  auto output = input.GetOutputChunk();
+
+  if (!local.importer) {
+    local.importer =
+        CreateImporter(input.GetContext(), bind, output.GetCapacity());
+  }
+  while (true) {
+    if (local.pending) {
+      auto chunk = local.importer->NextChunk();
+      if (chunk) {
+        const auto rows = chunk.GetRowCount();
+        for (idx_t col = 0; col < chunk.GetVectorCount(); col++) {
+          output.GetVector(col).Reference(chunk.GetVector(col));
+        }
+        output.GetVector(0).SetSize(rows);
+        local.current = std::make_unique<DataChunk>(std::move(chunk));
+        return;
+      }
+      local.pending = false;
+    }
+
+    // Claim the next record batch
+    auto batch_index = global.next_batch.fetch_add(1);
+    if (batch_index >= bind.batches.size()) {
       return;
     }
+    ArrowStructGuard<ArrowArray> array;
+    CheckArrow(
+        arrow::ExportRecordBatch(*bind.batches[batch_index], &array.value),
+        "Could not export the Arrow record batch");
+    // Every batch is converted on its own: flush releases rows that do not fill
+    // a chunk
+    local.importer->Append(array.value, true, true);
+    local.pending = true;
   }
-  int64_t output_size =
-      MinValue<int64_t>(STANDARD_VECTOR_SIZE,
-                        state.chunk->arrow_array.length - state.chunk_offset);
-  data.lines_read += output_size;
-  if (global_state.CanRemoveFilterColumns()) {
-    state.all_columns.Reset();
-    state.all_columns.SetCardinality(output_size);
-    ArrowToDuckDB(state, data.arrow_table.GetColumns(), state.all_columns,
-                  data.lines_read - output_size, false);
-    output.ReferenceColumns(state.all_columns, global_state.projection_ids);
-  } else {
-    output.SetCardinality(output_size);
-    ArrowToDuckDB(state, data.arrow_table.GetColumns(), output,
-                  data.lines_read - output_size, false);
-  }
-
-  output.Verify();
-  state.chunk_offset += output.size();
 }
 
-} // namespace duckdb
+} // namespace
+
+void RegisterArrowIPCScan(Extension &extension, Factory &factory) {
+  auto function = TableFunction::Create(factory);
+  function.SetName("scan_arrow_ipc");
+  function.GetSignature().AddParameter(
+      "buffers", factory.ParseType("STRUCT(ptr UBIGINT, size UBIGINT)[]"));
+  function.SetBindCallback(ScanBind)
+      .SetInitGlobalCallback(ScanInitGlobal)
+      .SetInitLocalCallback(ScanInitLocal)
+      .SetExecCallback(ScanExec);
+  extension.Register(function);
+}
+
+} // namespace duckdb_arrow

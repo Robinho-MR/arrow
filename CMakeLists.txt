@@ -3,9 +3,17 @@ cmake_minimum_required(VERSION 3.5...3.29)
 # Set extension name here
 set(TARGET_NAME arrow)
 
-set(EXTENSION_NAME ${TARGET_NAME}_extension)
 project(${TARGET_NAME})
-include_directories(src/include)
+
+set(CMAKE_CXX_STANDARD
+    "17"
+    CACHE STRING "C++ standard to enforce")
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+# The extension is written against DuckDB's stable C++ API only: it includes
+# nothing but duckdb_cpp.hpp (and duckdb_cpp_extension.hpp for its entrypoint),
+# and links the C++ API archive. It does not depend on the internals of the
+# DuckDB it is loaded into.
 
 set(EXTENSION_SOURCES src/arrow_extension.cpp src/arrow_stream_buffer.cpp
                       src/arrow_scan_ipc.cpp src/arrow_to_ipc.cpp)
@@ -48,11 +56,11 @@ ExternalProject_Add(
     -DARROW_WITH_OPENTELEMETRY=OFF -DARROW_WITH_BROTLI=OFF -DARROW_WITH_BZ2=OFF
     -DARROW_WITH_LZ4=OFF -DARROW_WITH_SNAPPY=OFF -DARROW_WITH_ZLIB=OFF
     -DARROW_WITH_ZSTD=OFF -DARROW_WITH_UCX=OFF -DARROW_WITH_UTF8PROC=OFF
-    -DARROW_WITH_RE2=OFF <SOURCE_DIR>/cpp
-    -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+    -DARROW_WITH_RE2=OFF <SOURCE_DIR>/cpp -DCMAKE_POLICY_VERSION_MINIMUM=3.5
   CMAKE_ARGS -Wno-dev
   UPDATE_COMMAND "")
 
+# Both the stable C++ API and Arrow are linked into the loadable extension
 ExternalProject_Get_Property(ARROW_EP install_dir)
 add_library(arrow STATIC IMPORTED GLOBAL)
 if(WIN32)
@@ -63,26 +71,17 @@ else()
                                          ${install_dir}/lib/libarrow.a)
 endif()
 
-# create static library
-add_library(${EXTENSION_NAME} STATIC ${EXTENSION_SOURCES})
-add_dependencies(${EXTENSION_NAME} ARROW_EP)
-target_link_libraries(${EXTENSION_NAME} PUBLIC arrow)
-target_include_directories(${EXTENSION_NAME} PRIVATE ${install_dir}/include)
-
-# create loadable extension
-set(PARAMETERS "-warnings")
-build_loadable_extension(${TARGET_NAME} ${PARAMETERS} ${EXTENSION_SOURCES})
+build_loadable_extension_capi_unstable(${TARGET_NAME} "" ${EXTENSION_SOURCES})
 add_dependencies(${TARGET_NAME}_loadable_extension ARROW_EP)
-target_link_libraries(${TARGET_NAME}_loadable_extension arrow)
+target_compile_definitions(${TARGET_NAME}_loadable_extension
+                           PRIVATE DUCKDB_CPP_API_LOADABLE)
+target_include_directories(
+  ${TARGET_NAME}_loadable_extension
+  PRIVATE ${CMAKE_CURRENT_LIST_DIR}/src/include ${install_dir}/include
+          ${DUCKDB_MODULE_BASE_DIR}/tools/cpp)
+target_link_libraries(${TARGET_NAME}_loadable_extension duckdb_cpp_api_loadable
+                      arrow)
 if(WIN32)
   target_compile_definitions(${TARGET_NAME}_loadable_extension
                              PUBLIC ARROW_STATIC)
 endif()
-target_include_directories(${TARGET_NAME}_loadable_extension
-                           PRIVATE ${install_dir}/include)
-
-install(
-  TARGETS ${EXTENSION_NAME}
-  EXPORT "${DUCKDB_EXPORT_SET}"
-  LIBRARY DESTINATION "${INSTALL_LIB_DIR}"
-  ARCHIVE DESTINATION "${INSTALL_LIB_DIR}")

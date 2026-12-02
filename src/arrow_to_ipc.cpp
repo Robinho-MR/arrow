@@ -4,6 +4,7 @@
 #include "arrow/array/array_nested.h"
 #include "arrow/array/builder_primitive.h"
 #include "arrow/buffer.h"
+#include "arrow/c/bridge.h"
 #include "arrow/io/memory.h"
 #include "arrow/ipc/options.h"
 #include "arrow/ipc/reader.h"
@@ -13,198 +14,175 @@
 #include "arrow/result.h"
 #include "arrow/status.h"
 #include "arrow/type_fwd.h"
-#include "arrow/c/bridge.h"
 
+#include <atomic>
 #include <memory>
+#include <string>
+#include <vector>
 
-#include "duckdb.hpp"
-#ifndef DUCKDB_AMALGAMATION
-#include "duckdb/common/arrow/result_arrow_wrapper.hpp"
-#include "duckdb/common/arrow/arrow_appender.hpp"
-#include "duckdb/common/arrow/arrow_converter.hpp"
-#include "duckdb/parser/parsed_data/create_table_function_info.hpp"
-#include "duckdb/function/table/arrow.hpp"
-#include "duckdb/main/client_properties.hpp"
-#endif
+namespace duckdb_arrow {
 
-namespace duckdb {
+using namespace duckdb::cxx;
 
-struct ToArrowIpcFunctionData : public TableFunctionData {
-  ToArrowIpcFunctionData() {}
+namespace {
+
+//! The number of vectors per record batch
+constexpr idx_t DEFAULT_CHUNK_SIZE = 120;
+
+struct ToIpcBindData {
   std::shared_ptr<arrow::Schema> schema;
-  idx_t chunk_size;
+  std::vector<std::string> names;
+  std::vector<LogicalType> types;
 };
 
-struct ToArrowIpcGlobalState : public GlobalTableFunctionState {
-  ToArrowIpcGlobalState() : sent_schema(false) {}
-  atomic<bool> sent_schema;
-  mutex lock;
+struct ToIpcGlobalState {
+  std::atomic<bool> sent_schema{false};
 };
 
-struct ToArrowIpcLocalState : public LocalTableFunctionState {
-  unique_ptr<ArrowAppender> appender;
-  idx_t current_count = 0;
+struct ToIpcLocalState {
+  std::unique_ptr<ArrowExporter> exporter;
   bool checked_schema = false;
 };
 
-unique_ptr<LocalTableFunctionState>
-ToArrowIPCFunction::InitLocal(ExecutionContext &context,
-                              TableFunctionInitInput &input,
-                              GlobalTableFunctionState *global_state) {
-  return make_uniq<ToArrowIpcLocalState>();
-}
-
-unique_ptr<GlobalTableFunctionState>
-ToArrowIPCFunction::InitGlobal(ClientContext &context,
-                               TableFunctionInitInput &input) {
-  return make_uniq<ToArrowIpcGlobalState>();
-}
-
-unique_ptr<FunctionData>
-ToArrowIPCFunction::Bind(ClientContext &context, TableFunctionBindInput &input,
-                         vector<LogicalType> &return_types,
-                         vector<string> &names) {
-  auto result = make_uniq<ToArrowIpcFunctionData>();
-
-  result->chunk_size = DEFAULT_CHUNK_SIZE * STANDARD_VECTOR_SIZE;
-
-  // Set return schema
-  return_types.emplace_back(LogicalType::BLOB);
-  names.emplace_back("ipc");
-  return_types.emplace_back(LogicalType::BOOLEAN);
-  names.emplace_back("header");
-
-  // Create the Arrow schema
-  ArrowSchema schema;
-  auto properties = context.GetClientProperties();
-  ArrowConverter::ToArrowSchema(&schema, input.input_table_types,
-                                input.input_table_names, properties);
-  result->schema = arrow::ImportSchema(&schema).ValueOrDie();
-
-  return std::move(result);
-}
-
-OperatorResultType ToArrowIPCFunction::Function(ExecutionContext &context,
-                                                TableFunctionInput &data_p,
-                                                DataChunk &input,
-                                                DataChunk &output) {
-  std::shared_ptr<arrow::Buffer> arrow_serialized_ipc_buffer;
-  auto &data = (ToArrowIpcFunctionData &)*data_p.bind_data;
-  auto &local_state = (ToArrowIpcLocalState &)*data_p.local_state;
-  auto &global_state = (ToArrowIpcGlobalState &)*data_p.global_state;
-
-  bool sending_schema = false;
-
-  bool caching_disabled = !PhysicalOperator::OperatorCachingAllowed(context);
-
-  if (!local_state.checked_schema) {
-    if (!global_state.sent_schema) {
-      lock_guard<mutex> init_lock(global_state.lock);
-      if (!global_state.sent_schema) {
-        // This run will send the schema, other threads can just send the
-        // buffers
-        global_state.sent_schema = true;
-        sending_schema = true;
-      }
-    }
-    local_state.checked_schema = true;
+template <class T> T ValueOrThrow(arrow::Result<T> result, const char *what) {
+  if (!result.ok()) {
+    throw InvalidInputException(std::string(what) + ": " +
+                                result.status().ToString());
   }
+  return std::move(result).ValueUnsafe();
+}
 
-  if (sending_schema) {
-    auto result = arrow::ipc::SerializeSchema(*data.schema);
-    arrow_serialized_ipc_buffer = result.ValueOrDie();
-    output.data[1].SetValue(0, Value::BOOLEAN(1));
-  } else {
-    if (!local_state.appender) {
-      local_state.appender = make_uniq<ArrowAppender>(input.GetTypes(), data.chunk_size,
-                                   context.client.GetClientProperties(),
-                                   ArrowTypeExtensionData::GetExtensionTypes(
-                                       context.client, input.GetTypes()));
-    }
+//! Owns an exported Arrow schema or array until it is handed over
+template <class T> struct ArrowStructGuard {
+  T value{};
 
-    // Append input chunk
-    local_state.appender->Append(input, 0, input.size(), input.size());
-    local_state.current_count += input.size();
-
-    // If chunk size is reached, we can flush to IPC blob
-    if (caching_disabled || local_state.current_count >= data.chunk_size) {
-      // Construct record batch from DataChunk
-      ArrowArray arr = local_state.appender->Finalize();
-      auto record_batch =
-          arrow::ImportRecordBatch(&arr, data.schema).ValueOrDie();
-
-      // Serialize recordbatch
-      auto options = arrow::ipc::IpcWriteOptions::Defaults();
-      auto result = arrow::ipc::SerializeRecordBatch(*record_batch, options);
-      arrow_serialized_ipc_buffer = result.ValueOrDie();
-
-      // Reset appender
-      local_state.appender.reset();
-      local_state.current_count = 0;
-
-      output.data[1].SetValue(0, Value::BOOLEAN(0));
-    } else {
-      return OperatorResultType::NEED_MORE_INPUT;
+  ArrowStructGuard() { value.release = nullptr; }
+  ~ArrowStructGuard() {
+    if (value.release) {
+      value.release(&value);
     }
   }
+  ArrowStructGuard(const ArrowStructGuard &) = delete;
+  ArrowStructGuard &operator=(const ArrowStructGuard &) = delete;
+};
 
-  // TODO clean up
-  auto wrapped_buffer =
-      make_buffer<ArrowStringVectorBuffer>(arrow_serialized_ipc_buffer);
-  auto &vector = output.data[0];
-  StringVector::AddBuffer(vector, wrapped_buffer);
-  auto data_ptr = (string_t *)vector.GetData();
-  *data_ptr = string_t((const char *)arrow_serialized_ipc_buffer->data(),
-                       arrow_serialized_ipc_buffer->size());
-  output.SetCardinality(1);
-
-  if (sending_schema) {
-    return OperatorResultType::HAVE_MORE_OUTPUT;
-  } else {
-    return OperatorResultType::NEED_MORE_INPUT;
+void ToIpcBind(TableFunction::BindInput &input) {
+  auto bind = std::make_unique<ToIpcBindData>();
+  for (idx_t i = 0; i < input.GetInputColumnCount(); i++) {
+    bind->names.push_back(input.GetInputColumnName(i));
+    bind->types.push_back(input.GetInputColumnType(i));
   }
+
+  // The Arrow schema of the table
+  ArrowExporter exporter(input.GetContext(), bind->types, bind->names);
+  ArrowStructGuard<ArrowSchema> schema;
+  exporter.GetSchema(schema.value);
+  // ImportSchema takes the schema over, also when it fails
+  auto imported = arrow::ImportSchema(&schema.value);
+  bind->schema =
+      ValueOrThrow(std::move(imported), "Could not import the Arrow schema");
+
+  auto &factory = input.GetContext().GetFactory();
+  input.AddResultColumn("ipc", factory.ParseType("BLOB"));
+  input.AddResultColumn("header", factory.ParseType("BOOLEAN"));
+  input.SetBindData<ToIpcBindData>(std::move(*bind));
 }
 
-OperatorFinalizeResultType ToArrowIPCFunction::FunctionFinal(
-    ExecutionContext &context, TableFunctionInput &data_p, DataChunk &output) {
-  auto &data = (ToArrowIpcFunctionData &)*data_p.bind_data;
-  auto &local_state = (ToArrowIpcLocalState &)*data_p.local_state;
-  std::shared_ptr<arrow::Buffer> arrow_serialized_ipc_buffer;
+void ToIpcInitGlobal(Operator::InitGlobalInput &input) {
+  input.SetGlobalState<ToIpcGlobalState>();
+}
 
-  // TODO clean up
-  if (local_state.appender) {
-    ArrowArray arr = local_state.appender->Finalize();
+void ToIpcInitLocal(Operator::InitLocalInput &input) {
+  input.SetLocalState<ToIpcLocalState>();
+}
+
+//! Writes one IPC message as a row of the output chunk
+void WriteMessage(DataChunk &output, idx_t row, const arrow::Buffer &message,
+                  bool header) {
+  auto ipc = output.GetVector(0);
+  ipc.AssignString(
+      row, std::string_view(reinterpret_cast<const char *>(message.data()),
+                            static_cast<size_t>(message.size())));
+  output.GetVector(1).GetDataMutable<bool>()[row] = header;
+}
+
+//! Serializes every array the exporter completed, one row each
+idx_t WriteArrays(ArrowExporter &exporter, const ToIpcBindData &bind,
+                  DataChunk &output) {
+  idx_t rows = 0;
+  while (true) {
+    ArrowStructGuard<ArrowArray> array;
+    if (!exporter.NextArray(array.value)) {
+      break;
+    }
+    // ImportRecordBatch takes the array over, also when it fails
     auto record_batch =
-        arrow::ImportRecordBatch(&arr, data.schema).ValueOrDie();
+        ValueOrThrow(arrow::ImportRecordBatch(&array.value, bind.schema),
+                     "Could not import the Arrow record batch");
+    auto message = ValueOrThrow(
+        arrow::ipc::SerializeRecordBatch(
+            *record_batch, arrow::ipc::IpcWriteOptions::Defaults()),
+        "Could not serialize the Arrow record batch");
+    WriteMessage(output, rows++, *message, false);
+  }
+  return rows;
+}
 
-    // Serialize recordbatch
-    auto options = arrow::ipc::IpcWriteOptions::Defaults();
-    auto result = arrow::ipc::SerializeRecordBatch(*record_batch, options);
-    arrow_serialized_ipc_buffer = result.ValueOrDie();
+void ToIpcExec(Operator::ExecInput &input) {
+  auto &bind = input.GetBindData<ToIpcBindData>();
+  auto &global = input.GetGlobalState<ToIpcGlobalState>();
+  auto &local = input.GetLocalState<ToIpcLocalState>();
+  auto output = input.GetOutputChunk();
 
-    auto wrapped_buffer =
-        make_buffer<ArrowStringVectorBuffer>(arrow_serialized_ipc_buffer);
-    auto &vector = output.data[0];
-    StringVector::AddBuffer(vector, wrapped_buffer);
-    auto data_ptr = (string_t *)vector.GetData();
-    *data_ptr = string_t((const char *)arrow_serialized_ipc_buffer->data(),
-                         arrow_serialized_ipc_buffer->size());
-    output.SetCardinality(1);
-    local_state.appender.reset();
-    output.data[1].SetValue(0, Value::BOOLEAN(0));
+  // The first thread to get here sends the schema, the others only send record
+  // batches
+  if (!local.checked_schema) {
+    local.checked_schema = true;
+    if (!global.sent_schema.exchange(true)) {
+      auto message = ValueOrThrow(arrow::ipc::SerializeSchema(*bind.schema),
+                                  "Could not serialize the schema");
+      WriteMessage(output, 0, *message, true);
+      output.GetVector(0).SetSize(1);
+      // The input chunk is not processed yet
+      input.SetResult(Operator::Result::HAVE_MORE_OUTPUT);
+      return;
+    }
   }
 
-  return OperatorFinalizeResultType::FINISHED;
+  if (!local.exporter) {
+    local.exporter = std::make_unique<ArrowExporter>(
+        input.GetContext(), bind.types, bind.names,
+        DEFAULT_CHUNK_SIZE * output.GetCapacity());
+  }
+  local.exporter->Append(input.GetInputChunk());
+  output.GetVector(0).SetSize(WriteArrays(*local.exporter, bind, output));
 }
 
-TableFunction ToArrowIPCFunction::GetFunction() {
-  TableFunction fun("to_arrow_ipc", {LogicalType::TABLE}, nullptr,
-                    ToArrowIPCFunction::Bind, ToArrowIPCFunction::InitGlobal,
-                    ToArrowIPCFunction::InitLocal);
-  fun.in_out_function = ToArrowIPCFunction::Function;
-  fun.in_out_function_final = ToArrowIPCFunction::FunctionFinal;
-
-  return fun;
+void ToIpcFinalize(Operator::FinalizeInput &input) {
+  auto &bind = input.GetBindData<ToIpcBindData>();
+  auto &local = input.GetLocalState<ToIpcLocalState>();
+  auto output = input.GetOutputChunk();
+  if (!local.exporter) {
+    return;
+  }
+  local.exporter->Flush();
+  output.GetVector(0).SetSize(WriteArrays(*local.exporter, bind, output));
 }
 
-} // namespace duckdb
+} // namespace
+
+void RegisterToArrowIPC(Extension &extension, Factory &factory) {
+  auto op = Operator::Create(factory);
+  op.SetInitGlobalCallback(ToIpcInitGlobal)
+      .SetInitLocalCallback(ToIpcInitLocal)
+      .SetExecCallback(ToIpcExec)
+      .SetFinalizeCallback(ToIpcFinalize);
+
+  auto function = TableFunction::Create(factory);
+  function.SetName("to_arrow_ipc");
+  function.SetBindCallback(ToIpcBind);
+  function.SetOperator(op, TableFunction::OperatorInput::TABLE);
+  extension.Register(function);
+}
+
+} // namespace duckdb_arrow
